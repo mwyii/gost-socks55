@@ -137,9 +137,11 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${GOST_BIN} -L "socks5://${ACCOUNT}:${PASSWORD}@:${PORT}?udp=true&udpBufferSize=65535"
+ExecStart=${GOST_BIN} -L "socks5://${ACCOUNT}:${PASSWORD}@:${PORT}?udp=true&udpBufferSize=4194304"
 Restart=always
 RestartSec=5
+LimitNOFILE=1048576
+Nice=-10
 
 [Install]
 WantedBy=multi-user.target
@@ -150,26 +152,104 @@ msg_warn "重载 systemd 并启动 ..."
 systemctl daemon-reload
 systemctl enable --now gost
 
-# --- 开启 BBR（TCP 拥塞控制，提升传输性能）---
-msg_warn "检查并开启 BBR ..."
+# --- 网络参数优化（sysctl，全部持久化到 /etc/sysctl.d/，带中文注释便于查看）---
+msg_warn "应用网络优化参数 ..."
+mkdir -p /etc/sysctl.d
+cat > /etc/sysctl.d/99-gost-optimize.conf <<'EOF'
+# ============================================================
+# 网络优化参数 —— 由 gost-setup.sh 生成
+# 查看当前生效值：sysctl -a | grep 参数名
+# ============================================================
+
+# ---------- 一、缓冲区：加大收发缓冲，高带宽/弱网下提升吞吐、减少丢包 ----------
+# 单个 socket 接收缓冲区上限 16MB
+net.core.rmem_max = 16777216
+# 单个 socket 发送缓冲区上限 16MB
+net.core.wmem_max = 16777216
+# 默认接收缓冲区 256KB
+net.core.rmem_default = 262144
+# 默认发送缓冲区 256KB
+net.core.wmem_default = 262144
+# TCP 接收缓冲：最小 4KB / 默认 87KB / 最大 16MB（自动调优）
+net.ipv4.tcp_rmem = 4096 87380 16777216
+# TCP 发送缓冲：最小 4KB / 默认 64KB / 最大 16MB（自动调优）
+net.ipv4.tcp_wmem = 4096 65536 16777216
+# UDP 接收缓冲最小值 16KB
+net.ipv4.udp_rmem_min = 16384
+# UDP 发送缓冲最小值 16KB
+net.ipv4.udp_wmem_min = 16384
+
+# ---------- 二、连接队列：抗突发连接，避免高并发时丢连接 ----------
+# listen 队列最大长度（配合 gost 高并发）
+net.core.somaxconn = 65535
+# 网卡接收队列长度，抗瞬时突发流量
+net.core.netdev_max_backlog = 250000
+# SYN 半连接队列最大长度
+net.ipv4.tcp_max_syn_backlog = 65535
+
+# ---------- 三、TCP 特性：快开、防 MTU 黑洞、抗丢包 ----------
+# TCP Fast Open：0 关闭 / 1 客户端 / 2 服务端 / 3 双向（减少握手往返）
+net.ipv4.tcp_fastopen = 3
+# MTU 探测：跨境链路 MTU 不匹配时自动探测，避免大包卡死
+net.ipv4.tcp_mtu_probing = 1
+# 启用时间戳：更精确的 RTT 计算，利于拥塞控制
+net.ipv4.tcp_timestamps = 1
+# 启用 SACK：选择性确认，丢包时只重传丢失段
+net.ipv4.tcp_sack = 1
+
+# ---------- 四、端口与 TIME_WAIT：减少端口耗尽，加快连接回收 ----------
+# 本地可用端口范围
+net.ipv4.ip_local_port_range = 1024 65535
+# 复用 TIME_WAIT 连接，缓解端口耗尽
+net.ipv4.tcp_tw_reuse = 1
+# FIN 等待超时，从默认 60 秒缩短到 15 秒
+net.ipv4.tcp_fin_timeout = 15
+# keepalive 探测：首次探测 600 秒后开始
+net.ipv4.tcp_keepalive_time = 600
+# keepalive 探测间隔 30 秒
+net.ipv4.tcp_keepalive_intvl = 30
+# keepalive 探测 3 次无响应即断开
+net.ipv4.tcp_keepalive_probes = 3
+
+# ---------- 五、文件描述符：系统级上限 ----------
+# 系统最大文件描述符数
+fs.file-max = 2097152
+EOF
+# 逐条应用：跳过空行和注释行；个别内核不认识的参数自动忽略，不中断脚本
+while IFS='=' read -r key val; do
+  key="$(echo "$key" | xargs)"; val="$(echo "$val" | xargs)"
+  case "$key" in ''|\#*) continue ;; esac
+  sysctl -w "$key=$val" >/dev/null 2>&1
+done < /etc/sysctl.d/99-gost-optimize.conf
+msg_ok "基础网络参数已应用并持久化，以下为已应用的优化清单："
+echo
+cat /etc/sysctl.d/99-gost-optimize.conf
+echo
+
+# --- 开启 BBR + FQ（TCP 拥塞控制，内核支持才开）---
+msg_warn "检查并开启 BBR + FQ ..."
 if grep -q bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-  # 即时生效
   sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1
   sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1
-  # 持久化：写独立配置文件，避免重复追加
-  mkdir -p /etc/sysctl.d
   cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
+# BBR + FQ 加速（由 gost-setup.sh 生成）
+# 队列调度算法：fq（公平队列，BBR 官方推荐搭配）
 net.core.default_qdisc = fq
+# TCP 拥塞控制算法：bbr（替代 cubic，高延迟/丢包链路吞吐更高）
 net.ipv4.tcp_congestion_control = bbr
 EOF
   CC="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+  QD="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
   if [ "$CC" = "bbr" ]; then
-    msg_ok "BBR 已开启并生效（当前: $CC）"
+    msg_ok "BBR + FQ 已开启并生效（拥塞控制: $CC / 队列: $QD）："
+    echo
+    cat /etc/sysctl.d/99-bbr.conf
+    echo
   else
     msg_warn "BBR 内核支持但设置未生效，当前: $CC"
   fi
 else
-  msg_warn "当前内核不支持 BBR，已跳过（不影响代理使用）"
+  msg_warn "当前内核不支持 BBR，已跳过（其余优化仍生效，不影响代理使用）"
 fi
 
 # --- 6. 最后一步：显示运行状态 ---
