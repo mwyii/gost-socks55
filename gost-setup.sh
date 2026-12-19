@@ -150,14 +150,44 @@ msg_warn "重载 systemd 并启动 ..."
 systemctl daemon-reload
 systemctl enable --now gost
 
+# --- 开启 BBR（TCP 拥塞控制，提升传输性能）---
+msg_warn "检查并开启 BBR ..."
+if grep -q bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  # 即时生效
+  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1
+  sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1
+  # 持久化：写独立配置文件，避免重复追加
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+  CC="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+  if [ "$CC" = "bbr" ]; then
+    msg_ok "BBR 已开启并生效（当前: $CC）"
+  else
+    msg_warn "BBR 内核支持但设置未生效，当前: $CC"
+  fi
+else
+  msg_warn "当前内核不支持 BBR，已跳过（不影响代理使用）"
+fi
+
 # --- 6. 最后一步：显示运行状态 ---
 echo
 msg_ok "部署完成，服务状态如下："
 echo
 systemctl status gost --no-pager
 echo
+# --- 获取公网 IP（用于连接信息）---
+IP4=""; IP6=""
+if command -v curl >/dev/null 2>&1; then
+  IP4="$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || curl -4 -s --max-time 5 https://ifconfig.me/ip 2>/dev/null)"
+  IP6="$(curl -6 -s --max-time 5 https://api64.ipify.org 2>/dev/null || curl -6 -s --max-time 5 https://ifconfig.me/ip 2>/dev/null)"
+fi
+
 msg_ok "连接信息："
-echo "  地址: 服务器 IPv4 或 [服务器 IPv6]"
+[ -n "$IP4" ] && echo "  IPv4 地址: $IP4" || echo "  IPv4 地址: 未获取到"
+[ -n "$IP6" ] && echo "  IPv6 地址: [$IP6]" || echo "  IPv6 地址: 未获取到（客户端若无 IPv6 请用 IPv4）"
 echo "  端口: $PORT"
 echo "  账号: $ACCOUNT"
 echo "  密码: $PASSWORD"
