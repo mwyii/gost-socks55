@@ -221,10 +221,7 @@ while IFS='=' read -r key val; do
   case "$key" in ''|\#*) continue ;; esac
   sysctl -w "$key=$val" >/dev/null 2>&1
 done < /etc/sysctl.d/99-gost-optimize.conf
-msg_ok "基础网络参数已应用并持久化，以下为已应用的优化清单："
-echo
-cat /etc/sysctl.d/99-gost-optimize.conf
-echo
+msg_ok "基础网络参数已应用并持久化"
 
 # --- 开启 BBR + FQ（TCP 拥塞控制，内核支持才开）---
 msg_warn "检查并开启 BBR + FQ ..."
@@ -241,10 +238,7 @@ EOF
   CC="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
   QD="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
   if [ "$CC" = "bbr" ]; then
-    msg_ok "BBR + FQ 已开启并生效（拥塞控制: $CC / 队列: $QD）："
-    echo
-    cat /etc/sysctl.d/99-bbr.conf
-    echo
+    msg_ok "BBR + FQ 已开启并生效（拥塞控制: $CC / 队列: $QD）"
   else
     msg_warn "BBR 内核支持但设置未生效，当前: $CC"
   fi
